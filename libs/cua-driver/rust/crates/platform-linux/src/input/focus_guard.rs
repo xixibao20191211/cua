@@ -45,6 +45,8 @@ pub(super) struct Atoms {
     net_client_list_stacking: u32,
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
+    net_wm_state: u32,
+    net_wm_state_hidden: u32,
 }
 
 pub struct X {
@@ -73,12 +75,16 @@ impl X {
         let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let state = conn.intern_atom(false, b"_NET_WM_STATE")?;
+        let state_hidden = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
             net_client_list: list.reply()?.atom,
             net_client_list_stacking: stack.reply()?.atom,
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
+            net_wm_state: state.reply()?.atom,
+            net_wm_state_hidden: state_hidden.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -388,6 +394,21 @@ impl X {
     }
 
     pub(super) fn activate(&self, target: Window, current: Window) {
+        let _ = self.conn.map_window(target);
+        // EWMH: remove _NET_WM_STATE_HIDDEN (action=0, source=2 pager/direct)
+        // before _NET_ACTIVE_WINDOW so Xfce/xfwm4 and similar WMs unminimize.
+        let unhide = ClientMessageEvent::new(
+            32,
+            target,
+            self.atoms.net_wm_state,
+            [0, self.atoms.net_wm_state_hidden, 0, 2, 0],
+        );
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            unhide,
+        );
         let event = self.activation_event(target, current);
         let _ = self.conn.send_event(
             false,
