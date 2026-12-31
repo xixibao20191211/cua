@@ -162,7 +162,8 @@ impl<B: Os> Session<B> {
                     serde_json::json!({"code":"invalid_arguments","tool":name,"detail":detail}),
                 )
             })?;
-            coerce_string_scalars(&def.input_schema, &mut args);
+            let advertised = advertised_runtime_input_schema(name, &def.input_schema);
+            coerce_string_scalars(&advertised, &mut args);
         }
         normalize_delivery_mode_args(def, &mut args);
         if name == "browser_prepare" && self.restrictions.bounded() {
@@ -178,6 +179,11 @@ impl<B: Os> Session<B> {
                 ),
             );
         }
+        let post_verify = if step {
+            crate::post_action_verify::PostActionVerify::default()
+        } else {
+            crate::post_action_verify::take_from_args(name, &mut args)?
+        };
         crate::action_target::normalize_action_target(name, &mut args)?;
         crate::action_target::enforce_delivery_target(name, &args)?;
         let operation = d.operations.get(name).copied();
@@ -368,8 +374,29 @@ impl<B: Os> Session<B> {
                     .map_err(|e| output_mismatch(name, "typed_output_mismatch", e.to_string()))?;
             }
         }
-        if let Some(candidate) = candidate {
-            result = crate::window_target::note_resolved_window(result, &candidate)
+        if let Some(ref candidate) = candidate {
+            result = crate::window_target::note_resolved_window(result, candidate)
+        }
+        if !step && post_verify.requested() && result.is_error != Some(true) {
+            let resolved_pid = args["pid"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v != 0);
+            let resolved_wid = args["window_id"]
+                .as_u64()
+                .filter(|&v| v != 0)
+                .or_else(|| candidate.as_ref().map(|c| c.window_id));
+            crate::post_action_verify::attach(
+                self,
+                post_verify,
+                args.get("scope").and_then(Value::as_str) == Some("desktop"),
+                call.display_id(),
+                args.get("session"),
+                resolved_pid,
+                resolved_wid,
+                &mut result,
+            )
+            .await;
         }
         Ok(result)
     }
