@@ -109,6 +109,14 @@ async fn invoke(
         ) => send!((value.as_str(),)),
         ("GetRects" | "GetKeyboard" | "GetVersion" | "Capture" | "HideCursor", []) => send!(()),
         ("Activate", [id]) => send!((parse_u32(id)?,)),
+        ("Move", [id, x, y]) => send!((parse_u32(id)?, parse_i32(x)?, parse_i32(y)?)),
+        ("MoveResize", [id, x, y, width, height]) => send!((
+            parse_u32(id)?,
+            parse_i32(x)?,
+            parse_i32(y)?,
+            parse_i32(width)?,
+            parse_i32(height)?,
+        )),
         ("MoveCursor" | "ClickPulse", [x, y]) => {
             send!((parse_i32(x)?, parse_i32(y)?))
         }
@@ -126,7 +134,7 @@ async fn invoke(
     };
     let body = reply.body();
     let decoded = match member {
-        "GetRects" | "GetKeyboard" => body.deserialize::<String>().ok(),
+        "GetRects" | "GetKeyboard" | "MoveResize" => body.deserialize::<String>().ok(),
         "GetNameOwner" | "Capture" | "CaptureWindow" => body
             .deserialize::<String>()
             .ok()
@@ -139,7 +147,7 @@ async fn invoke(
             .deserialize::<(String, u32, u32)>()
             .ok()
             .map(|(png, width, height)| format!("('{png}', uint32 {width}, uint32 {height})")),
-        "Activate" => body
+        "Activate" | "Move" => body
             .deserialize::<bool>()
             .ok()
             .map(|value| format!("({value},)")),
@@ -199,6 +207,15 @@ mod tests {
         }
         fn activate(&self, id: u32) -> bool {
             id == 7
+        }
+        fn move_resize(&self, id: u32, x: i32, y: i32, width: i32, height: i32) -> String {
+            if width <= 0 || height <= 0 {
+                return r#"{"ok":false,"error":"invalid_size","message":"invalid"}"#.into();
+            }
+            if id != 7 {
+                return r#"{"ok":false,"error":"window_not_found","message":"missing"}"#.into();
+            }
+            format!(r#"{{"ok":true,"id":{id},"x":{x},"y":{y},"w":{width},"h":{height}}}"#)
         }
         fn set_cursor_state(
             &self,
@@ -324,6 +341,36 @@ mod tests {
         assert_eq!(
             call("Activate", vec!["8".into()]).await.as_deref(),
             Ok("(false,)")
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "7".into(),
+                    "180".into(),
+                    "90".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":true,"id":7,"x":180,"y":90,"w":760,"h":560}"#)
+        );
+        assert_eq!(
+            call(
+                "MoveResize",
+                vec![
+                    "8".into(),
+                    "180".into(),
+                    "90".into(),
+                    "760".into(),
+                    "560".into()
+                ]
+            )
+            .await
+            .as_deref(),
+            Ok(r#"{"ok":false,"error":"window_not_found","message":"missing"}"#)
         );
         assert_eq!(
             call(

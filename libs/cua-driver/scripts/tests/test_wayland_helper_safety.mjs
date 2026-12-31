@@ -81,7 +81,7 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
     assert.deepEqual(counts, {});
   } else {
     helper.enable();
-    assert.equal(helper.GetVersion(), 14);
+    assert.equal(helper.GetVersion(), 15);
     assert.equal(counts.export, 1);
     assert.equal(counts.own, 1);
     assert.equal(counts.actor, 5);
@@ -248,4 +248,75 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.equal(helper._path, null, 'hiding stops the path');
   helper.disable();
   delete globalThis.helperClock;
+}
+
+// API 15: MoveResize unmaximizes, validates geometry/capabilities, and returns structured JSON.
+{
+  const { default: Extension } = await import(`${extension}?move_resize`);
+  const helper = new Extension();
+  const makeWindow = (id, opts = {}) => {
+    const state = {
+      x: opts.x ?? 10,
+      y: opts.y ?? 20,
+      width: opts.width ?? 640,
+      height: opts.height ?? 480,
+      maximized: opts.maximized ?? false,
+      fullscreen: opts.fullscreen ?? false,
+      movable: opts.movable ?? true,
+      resizable: opts.resizable ?? true,
+      calls: [],
+    };
+    return {
+      state,
+      get_stable_sequence: () => id,
+      is_fullscreen: () => state.fullscreen,
+      allows_move: () => state.movable,
+      allows_resize: () => state.resizable,
+      is_maximized: () => state.maximized,
+      unmaximize: () => { state.maximized = false; state.calls.push(['unmaximize']); },
+      get_frame_rect: () => ({ x: state.x, y: state.y, width: state.width, height: state.height }),
+      move_frame: (userOp, x, y) => {
+        state.calls.push(['move_frame', userOp, x, y]);
+        state.x = x;
+        state.y = y;
+      },
+      move_resize_frame: (userOp, x, y, width, height) => {
+        state.calls.push(['move_resize_frame', userOp, x, y, width, height]);
+        state.x = x;
+        state.y = y;
+        state.width = width;
+        state.height = height;
+      },
+    };
+  };
+
+  const normal = makeWindow(11, { maximized: true });
+  const fixed = makeWindow(12, { width: 400, height: 300, resizable: false });
+  const full = makeWindow(13, { fullscreen: true });
+  const pinned = makeWindow(14, { movable: false });
+  const nodeGlobal = globalThis.global;
+  globalThis.global = {
+    get_window_actors: () => [normal, fixed, full, pinned].map(meta_window => ({ meta_window })),
+  };
+
+  assert.deepEqual(JSON.parse(helper.MoveResize(11, 180, 90, 760, 560)), {
+    ok: true, id: 11, x: 180, y: 90, w: 760, h: 560,
+  });
+  assert.deepEqual(normal.state.calls, [
+    ['unmaximize'],
+    ['move_resize_frame', true, 180, 90, 760, 560],
+  ]);
+
+  assert.deepEqual(JSON.parse(helper.MoveResize(12, 50, 60, 400, 300)), {
+    ok: true, id: 12, x: 50, y: 60, w: 400, h: 300,
+  });
+  assert.deepEqual(fixed.state.calls, [['move_frame', true, 50, 60]]);
+  assert.equal(JSON.parse(helper.MoveResize(12, 50, 60, 500, 300)).error, 'not_resizable');
+  assert.equal(JSON.parse(helper.MoveResize(13, 0, 0, 800, 600)).error, 'fullscreen');
+  assert.equal(JSON.parse(helper.MoveResize(14, 0, 0, 800, 600)).error, 'not_movable');
+  assert.equal(JSON.parse(helper.MoveResize(999, 0, 0, 800, 600)).error, 'window_not_found');
+  assert.equal(JSON.parse(helper.MoveResize(11, 0, 0, 0, 600)).error, 'invalid_size');
+  assert.equal(JSON.parse(helper.MoveResize(11, 0, 0, 800, -5)).error, 'invalid_size');
+
+  globalThis.global = nodeGlobal;
 }

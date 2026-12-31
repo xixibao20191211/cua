@@ -37,9 +37,13 @@ It exposes `org.cua.WinRects` on the session bus:
   `GetRects` afterwards, the same accepted-then-verify contract `Activate`
   already uses. Refused (with `false`) for a fullscreen window, for a window
   that does not allow moving, and for an id that is no longer mapped.
-  Resizing is deliberately not offered: a Wayland client owns its own size, and
-  `move_resize_frame` on it sends a `xdg_toplevel.configure` the client is free
-  to ignore, so a `Resize` method would report success while nothing changed.
+- `MoveResize(id,x,y,width,height) -> json` (API 15): move and resize a window
+  frame in stage pixels (`{ok: true, id, x, y, w, h}` or
+  `{ok: false, error, message}`). Unmaximizes maximized windows first, refuses
+  fullscreen/unmovable/non-resizable targets with an explicit error code, and
+  pairs with `cua-driver`'s post-write `GetRects` `FrameReadback` loop so a
+  Wayland client that ignores `xdg_toplevel.configure` is reported honestly as
+  a no-op or partial frame rather than unverified success.
 - `Capture() -> png_base64`: capture the compositor stage through Shell's
   screenshot API. cua-driver crops it with the same authoritative geometry.
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide
