@@ -31,6 +31,25 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
     window_target_candidates_for_pid(crate::wayland::list_windows_dispatch(Some(pid)), pid)
 }
 
+/// Resolve the owning PID of a live window ID across Wayland and X11.
+/// Returns `None` when `window_id` does not correspond to any live window.
+pub(crate) fn window_owner_pid(window_id: u64) -> Option<u32> {
+    if crate::wayland::is_wayland() {
+        return crate::wayland::list_windows_dispatch(None)
+            .into_iter()
+            .find(|window| window.xid == window_id)
+            .and_then(|window| window.pid);
+    }
+    let info = crate::x11::window_info(window_id)?;
+    if let Some(pid) = info.pid {
+        return Some(pid);
+    }
+    // Cross-process or unattributed X11 transient dialogs inherit their
+    // transient parent's owner when `_NET_WM_PID` / XRes was omitted.
+    let parent = crate::x11::transient_for(window_id)?;
+    crate::x11::window_info(parent).and_then(|w| w.pid)
+}
+
 /// Topmost on-screen window of `pid` covering a desktop-frame point.
 pub(crate) fn at_point(pid: i64, x: f64, y: f64) -> Option<u64> {
     let pid = u32::try_from(pid).ok()?;

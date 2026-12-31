@@ -28,6 +28,7 @@ mod program;
 mod relay;
 mod sdk_adapter;
 mod source;
+pub mod stdio_guard;
 mod target;
 mod transport;
 
@@ -40,6 +41,7 @@ pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;
 pub use relay::{cli_call, proxy};
 pub use sdk_adapter::SdkAdapter;
+pub use stdio_guard::{async_protocol_stdout, isolate_protocol_stdout, protocol_stdout};
 
 use cua_driver_core::ipc::lanes::{self, Surface};
 
@@ -452,7 +454,10 @@ fn needs_edit_review(data: &Value, effect: Option<ActionEffect>) -> bool {
 fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
     use program::Action;
     matches!(action, Action::Set(_) | Action::Type(_) | Action::Insert(_))
-        && matches!(next, Some(Action::Click(_) | Action::DoubleClick(_)))
+        && matches!(
+            next,
+            Some(Action::Click(_) | Action::DoubleClick(_) | Action::TripleClick(_))
+        )
 }
 
 // A plan's original pixels can only be verified before its first input.
@@ -1304,6 +1309,7 @@ async fn close(camera: &mut Option<Camera>) {
 /// `computer` for `cua-driver mcp --pid`, or the packed desktop surface. The
 /// target is bound before `open` compiles policy and starts the runtime.
 pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -> Result<()> {
+    stdio_guard::isolate_protocol_stdout()?;
     let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),

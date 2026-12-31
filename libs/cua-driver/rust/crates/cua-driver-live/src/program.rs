@@ -115,6 +115,7 @@ pub enum WaitFor {
 pub enum Action {
     Click(Control),
     DoubleClick(Control),
+    TripleClick(Control),
     RightClick(Control),
     Key(String),
     Shortcut(String),
@@ -259,6 +260,7 @@ impl Action {
         match self {
             Self::Click(control)
             | Self::DoubleClick(control)
+            | Self::TripleClick(control)
             | Self::RightClick(control)
             | Self::Set((control, _))
             | Self::Type((control, _)) => Some(control),
@@ -287,6 +289,7 @@ impl Action {
         match self {
             Self::Click(_) => "click",
             Self::DoubleClick(_) => "double_click",
+            Self::TripleClick(_) => "triple_click",
             Self::RightClick(_) => "right_click",
             Self::Key(_) => "key",
             Self::Shortcut(_) => "shortcut",
@@ -308,6 +311,7 @@ impl Action {
         match self {
             Self::Click(Control::Pixel(p))
             | Self::DoubleClick(Control::Pixel(p))
+            | Self::TripleClick(Control::Pixel(p))
             | Self::RightClick(Control::Pixel(p))
             | Self::Type((Control::Pixel(p), _))
             | Self::Hover(p) => Some(vec![*p]),
@@ -360,6 +364,7 @@ impl View {
                 let point = match action {
                     Action::Click(Control::Pixel(point))
                     | Action::DoubleClick(Control::Pixel(point))
+                    | Action::TripleClick(Control::Pixel(point))
                     | Action::RightClick(Control::Pixel(point))
                     | Action::Type((Control::Pixel(point), _)) => *point,
                     _ => return Ok(None),
@@ -510,10 +515,14 @@ impl View {
                     ensure!(!text.trim().is_empty(), "empty expectation");
                     json!({"expect":text})
                 }
-                Action::Click(c) | Action::DoubleClick(c) | Action::RightClick(c) => {
+                Action::Click(c)
+                | Action::DoubleClick(c)
+                | Action::TripleClick(c)
+                | Action::RightClick(c) => {
                     let mut args = self.target(c)?;
                     match action {
                         Action::DoubleClick(_) => args["count"] = json!(2),
+                        Action::TripleClick(_) => args["count"] = json!(3),
                         Action::RightClick(_) => args["button"] = json!("right"),
                         _ => {}
                     }
@@ -623,6 +632,7 @@ pub fn inventory(menus: bool, desktop: bool) -> Value {
     let mut actions = json!({
         "click":control_schema(),
         "double_click":control_schema(),
+        "triple_click":control_schema(),
         "right_click":control_schema(),
         "key":{"type":"string","enum":KEYS},
         "shortcut":{"type":"string","enum":shortcuts},

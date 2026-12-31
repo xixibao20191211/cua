@@ -28,13 +28,33 @@ type Frame = ((f64, f64), (u32, u32));
 fn x11_frame(xid: u64) -> Result<Frame> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
+    let window = u32::try_from(xid).map_err(|_| {
+        Refusal::new(
+            RefusalCode::WindowNotFound,
+            format!("window_id {xid} no longer exists"),
+        )
+        .target(None, xid)
+    })?;
     let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
-    let size = conn.get_geometry(xid as u32)?;
+    let size = conn.get_geometry(window)?;
     let at = conn
-        .translate_coordinates(xid as u32, root, 0, 0)?
-        .reply()?;
-    let size = size.reply()?;
+        .translate_coordinates(window, root, 0, 0)?
+        .reply()
+        .map_err(|_| {
+            Refusal::new(
+                RefusalCode::WindowNotFound,
+                format!("window_id {xid} no longer exists"),
+            )
+            .target(None, xid)
+        })?;
+    let size = size.reply().map_err(|_| {
+        Refusal::new(
+            RefusalCode::WindowNotFound,
+            format!("window_id {xid} no longer exists"),
+        )
+        .target(None, xid)
+    })?;
     Ok((
         (f64::from(at.dst_x), f64::from(at.dst_y)),
         (u32::from(size.width), u32::from(size.height)),
@@ -45,8 +65,13 @@ fn frame(xid: u64) -> Result<Frame> {
     if !wayland::is_wayland() {
         return x11_frame(xid);
     }
-    let (x, y, width, height) = wayland::window_geometry(xid)
-        .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
+    let (x, y, width, height) = wayland::window_geometry(xid).ok_or_else(|| {
+        Refusal::new(
+            RefusalCode::WindowNotFound,
+            format!("window_id {xid} no longer exists"),
+        )
+        .target(None, xid)
+    })?;
     anyhow::ensure!(
         width > 0 && height > 0,
         "Wayland window {xid} has no usable geometry"
@@ -145,6 +170,34 @@ pub(crate) async fn screen_point(xid: u64, (x, y): (f64, f64)) -> Option<(f64, f
     place.ok()?.ok()
 }
 
+/// Screen-absolute place of an X11 window-local point, refusing missing
+/// windows with `WindowNotFound` and out-of-bounds coordinates with
+/// `PointOutsideWindow`.
+pub(crate) async fn checked_x11_screen_point(
+    xid: u64,
+    (x, y): (f64, f64),
+) -> Result<(f64, f64), Refusal> {
+    let checked = spawn_blocking(move || -> Result<(f64, f64)> {
+        let ((left, top), (width, height)) = x11_frame(xid)?;
+        let (ix, iy) = rounded((x, y));
+        let (bx, by) = (left.round() as i32, top.round() as i32);
+        if ix < 0 || iy < 0 || ix >= (width as i32) || iy >= (height as i32) {
+            return Err(crate::input::PointOutsideWindow {
+                target_window: xid,
+                screen_x: bx.saturating_add(ix),
+                screen_y: by.saturating_add(iy),
+                window_x: ix,
+                window_y: iy,
+                bounds: (bx, by, width, height),
+            }
+            .into());
+        }
+        Ok((left + x, top + y))
+    })
+    .await;
+    worked(checked)
+}
+
 pub(crate) fn screenshot_scale(
     state: &State,
     call: &Call,
@@ -169,6 +222,13 @@ pub(crate) fn scope_unproven(window: u64, why: &anyhow::Error) -> Refusal {
         .target(None, window)
 }
 
+fn token_scope_unproven(index: usize, window: u64, why: &anyhow::Error) -> Refusal {
+    if let Some(stale) = super::refuse::stale_element(index, why) {
+        return stale.target(None, window);
+    }
+    scope_unproven(window, why)
+}
+
 /// Prove from a fresh walk that the token's observed element is still in the
 /// token's window, then carry that element to dispatch. `Ok(None)` without a
 /// token. Refuses before any dispatch.
@@ -185,14 +245,14 @@ pub(crate) async fn prove_token_element(
     else {
         return Ok(None);
     };
-    let (xid, identity) = (*xid, element.identity.clone());
+    let (xid, index, identity) = (*xid, *element_index, element.identity.clone());
     spawn_blocking(move || {
         let element = crate::atspi::WindowElement::Identity(identity);
         crate::atspi::require_window_element(pid, xid, element)
     })
     .await
     .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")))
-    .map_err(|error| scope_unproven(xid, &error))?;
+    .map_err(|error| token_scope_unproven(index, xid, &error))?;
     Ok(Some(TokenElement::new(*element_index, element.clone())))
 }
 

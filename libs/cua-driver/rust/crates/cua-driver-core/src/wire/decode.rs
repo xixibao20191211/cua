@@ -397,14 +397,24 @@ impl WindowRead {
         let display_only = window_state_view::display_only(args)?;
         let observation_only = display_only;
         let pid = args.require_u32("pid")?;
-        let window_id = match args.opt_u64("window_id") {
-            None if !os.finds_window => Some(args.require_u64("window_id")?),
-            window_id => window_id,
+        let window_id = match args.get("window_id") {
+            None | Some(Value::Null) if !os.finds_window => Some(args.require_u64("window_id")?),
+            None | Some(Value::Null) => None,
+            Some(raw) => {
+                let id = raw.as_u64().filter(|&id| id != 0).ok_or_else(|| {
+                    ToolResult::error(
+                        "get_window_state: window_id must be a positive integer. Use a window_id from list_windows.",
+                    )
+                    .with_structured(json!({"code": "invalid_arguments"}))
+                })?;
+                Some(id)
+            }
         };
         if window_id.is_some_and(|id| !os.addresses(pid, id)) {
             return Err(ToolResult::error(
                 "get_window_state: window_id is out of range. Use a window_id from list_windows.",
-            ));
+            )
+            .with_structured(json!({"code": "window_not_found"})));
         }
         let max_image_dimension = args
             .get("max_image_dimension")

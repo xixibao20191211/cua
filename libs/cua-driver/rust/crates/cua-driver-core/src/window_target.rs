@@ -122,14 +122,40 @@ impl TargetResolver {
         rows: &crate::observations::Observations<S>,
         keyboard: bool,
     ) -> Result<Option<WindowTargetCandidate>, ToolResult> {
-        if let (Some(owner), Some(pid), Some(window_id)) = (
-            self.window_owner.filter(|_| args["scope"] != "desktop"),
-            args["pid"].as_u64(),
-            args["window_id"].as_u64(),
-        ) {
-            let owner = tokio::task::spawn_blocking(move || owner(window_id)).await;
-            if let Err(refusal) = owned_window(pid, window_id, owner.ok().flatten()) {
-                return Err(refusal.into());
+        if let Some(raw_wid) = args.get("window_id").filter(|v| !v.is_null()) {
+            let Some(window_id) = raw_wid.as_u64().filter(|&id| id != 0) else {
+                return Err(Refusal::new(
+                    RefusalCode::InvalidArguments,
+                    "window_id must be a positive integer",
+                )
+                .into());
+            };
+            if let Some(owner) = self.window_owner.filter(|_| args["scope"] != "desktop") {
+                let found = tokio::task::spawn_blocking(move || owner(window_id))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(pid) = args["pid"].as_u64() {
+                    if let Err(refusal) = owned_window(pid, window_id, found) {
+                        return Err(refusal.into());
+                    }
+                } else if args.get("pid").is_none_or(Value::is_null) {
+                    match found {
+                        Some(owner_pid) => {
+                            if let Some(object) = args.as_object_mut() {
+                                object.insert("pid".to_owned(), owner_pid.into());
+                            }
+                        }
+                        None => {
+                            return Err(Refusal::new(
+                                RefusalCode::WindowNotFound,
+                                format!("window_id {window_id} no longer exists"),
+                            )
+                            .target(None, window_id)
+                            .into());
+                        }
+                    }
+                }
             }
         }
         if self.token_owner {
@@ -316,6 +342,53 @@ pub(crate) fn note_resolved_window(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observations::Observations;
+    use serde_json::json;
+
+    fn fake_owner(wid: u64) -> Option<u32> {
+        (wid == 42).then_some(777)
+    }
+
+    #[tokio::test]
+    async fn resolve_validates_explicit_window_id_with_or_without_pid() {
+        let mut resolver = TargetResolver::new(|_| Vec::new());
+        resolver.window_owner = Some(fake_owner);
+        let rows = Observations::<()>::default();
+
+        // Bad window_id <= 0 -> invalid_arguments
+        let err = resolver
+            .resolve(&mut json!({"window_id": 0}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
+
+        // Unknown window_id without pid -> window_not_found
+        let err = resolver
+            .resolve(&mut json!({"window_id": 9999}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.structured_content.unwrap()["code"], "window_not_found");
+
+        // Known window_id without pid -> fills owning pid
+        let mut args = json!({"window_id": 42});
+        assert!(resolver.resolve(&mut args, &rows, false).await.is_ok());
+        assert_eq!(args["pid"], 777);
+
+        // Known window_id with mismatched pid -> window_pid_mismatch
+        let err = resolver
+            .resolve(&mut json!({"pid": 123, "window_id": 42}), &rows, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.structured_content.unwrap()["code"],
+            "window_pid_mismatch"
+        );
+    }
 }
 
 /// Normalize a front-to-back enumeration position into the shared

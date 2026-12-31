@@ -51,6 +51,9 @@ pub(crate) fn input_refusal(error: Error) -> Refusal {
             .reason("point_outside_window")
             .target(None, outside.target_window);
     }
+    if error.is::<crate::wayland::layout::PointOutsideDesktop>() {
+        return Refusal::new(RefusalCode::InvalidArguments, text).reason("point_outside_desktop");
+    }
     if error.is::<super::element::ElementBoundsUnusable>() {
         let reason = "element_bounds_unavailable";
         return Refusal::new(RefusalCode::ElementNotVisible, text).reason(reason);
@@ -110,7 +113,19 @@ pub(crate) fn worked<T>(outcome: Result<Result<T>, tokio::task::JoinError>) -> R
 /// The object a token observed no longer answers, so the token is stale.
 /// Nothing reached that object, and nothing else takes its place.
 pub(crate) fn stale_element(index: usize, error: &Error) -> Option<Refusal> {
-    let gone = error.is::<crate::atspi::native::CachedElementGone>();
+    let full = format!("{error:#}");
+    let dead_dbus_object = [
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "Object does not exist at path",
+        "object does not exist at path",
+        "cached element is gone",
+        "cached element unreachable",
+    ]
+    .iter()
+    .any(|marker| full.contains(marker));
+    let gone = error.is::<crate::atspi::native::CachedElementGone>() || dead_dbus_object;
     gone.then(|| {
         let detail = format!("element [{index}] is gone ({error})");
         Refusal::new(RefusalCode::StaleElementToken, detail)
@@ -284,5 +299,26 @@ mod tests {
         assert!(fault.escalation.is_none());
         let mode = fault.sent.as_ref().unwrap().actual_delivery;
         assert_eq!(mode, Some(ActualDelivery::Unknown));
+    }
+
+    #[test]
+    fn out_of_bounds_desktop_and_dead_atspi_dbus_objects_map_to_clean_refusals() {
+        let oob = crate::wayland::layout::PointOutsideDesktop {
+            x: 2400,
+            y: -20,
+            bounds: (0, 0, 1920, 1080),
+        };
+        let refusal = input_refusal(oob.into());
+        assert_eq!(refusal.code(), "invalid_arguments");
+        assert_eq!(
+            refusal.fault().and_then(|f| f.reason),
+            Some("point_outside_desktop")
+        );
+
+        let dead = Error::msg(
+            "org.freedesktop.DBus.Error.UnknownObject: Object does not exist at path '/org/a11y/atspi/accessible/99'",
+        );
+        let stale = element_refusal(Some(4), dead);
+        assert_eq!(stale.code(), "stale_element_token");
     }
 }

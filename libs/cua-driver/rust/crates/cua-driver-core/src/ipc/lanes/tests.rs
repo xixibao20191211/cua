@@ -573,3 +573,72 @@ fn an_exclusion_client_requires_every_document_from_the_serving_process() {
     )
     .is_ok());
 }
+
+#[tokio::test]
+async fn rapid_burst_blank_lines_and_content_length_frames_decode_cleanly() {
+    let (mut tx, rx) = tokio::io::duplex(32 * 1024);
+    let mut input = Lines::new(BufReader::new(rx), MAX_COMMAND);
+
+    let writer = tokio::spawn(async move {
+        tx.write_all(b"\n\r\n   \t\r\n").await.unwrap();
+        for idx in 1..=64u32 {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": idx,
+                "method": "tools/call",
+                "params": {"name": "press_key", "arguments": {"key": "a"}}
+            }))
+            .unwrap();
+            if idx % 2 == 0 {
+                let header = format!(
+                    "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+                    body.len()
+                );
+                // Stream header and payload in small slices to exercise partial-read state.
+                for chunk in header.as_bytes().chunks(7) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                for chunk in body.chunks(11) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+                tx.write_all(b"\r\n\n").await.unwrap();
+            } else {
+                tx.write_all(&body).await.unwrap();
+                tx.write_all(b"\n\n").await.unwrap();
+            }
+        }
+    });
+
+    for expected_id in 1..=64u32 {
+        let raw = input
+            .next()
+            .await
+            .unwrap()
+            .expect("expected framed message");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["id"], json!(expected_id));
+        assert_eq!(parsed["params"]["name"], "press_key");
+    }
+    writer.await.unwrap();
+    assert!(input.next().await.unwrap().is_none());
+}
+
+#[test]
+fn sync_frame_reader_handles_blank_lines_and_content_length() {
+    let body = br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+    let stream = format!(
+        "\r\n\nContent-Length: {}\r\n\r\n{}\n{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}}\n   \n",
+        body.len(),
+        std::str::from_utf8(body).unwrap()
+    );
+    let mut cursor = std::io::Cursor::new(stream.into_bytes());
+    let first: Value =
+        serde_json::from_slice(&read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap())
+            .unwrap();
+    let second: Value =
+        serde_json::from_slice(&read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().unwrap())
+            .unwrap();
+    assert_eq!(first["id"], 7);
+    assert_eq!(second["id"], 8);
+    assert!(read_sync_frame(&mut cursor, MAX_COMMAND).unwrap().is_none());
+}

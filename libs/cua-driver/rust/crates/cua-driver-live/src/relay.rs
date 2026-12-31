@@ -24,13 +24,14 @@ type Output = (Message, Option<Arc<FrameReader>>);
 /// Keep encoding and a stalled stdout off the command path. A reader
 /// reference stays with each queued descriptor across a reconnect.
 fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
-    let (tx, mut rx) = mpsc::channel::<Output>(16);
+    let protocol_out = crate::stdio_guard::protocol_stdout()?;
+    let (tx, mut rx) = mpsc::channel::<Output>(256);
     let (done, drained) = oneshot::channel();
     std::thread::Builder::new()
         .name("cua-mcp-output".into())
         .spawn(move || {
-            let mut drain = || -> Result<()> {
-                let mut out = io::BufWriter::new(io::stdout().lock());
+            let drain = || -> Result<()> {
+                let mut out = io::BufWriter::new(protocol_out);
                 let mut bytes = Vec::new();
                 while let Some((message, frames)) = rx.blocking_recv() {
                     if let Some(value) = to_stdio(message, frames.as_deref(), &mut bytes)? {
@@ -269,7 +270,7 @@ pub async fn proxy(
                     }
                 }
             }
-            ensure!(pending.len() < 32, "too many outstanding MCP requests");
+            ensure!(pending.len() < 256, "too many outstanding MCP requests");
             pending.push((id.clone(), req.method == "initialize"));
         } else if req.method == "notifications/cancelled" {
             if let Some(id) = req.params.as_ref().and_then(|p| p.get("requestId")) {
@@ -279,7 +280,12 @@ pub async fn proxy(
             continue;
         }
         if let Some(c) = &mut client {
-            c.writer.write_all(&line).await?;
+            let mut framed = line;
+            if !framed.ends_with(b"\n") {
+                framed.push(b'\n');
+            }
+            c.writer.write_all(&framed).await?;
+            c.writer.flush().await?;
         }
     }
     drop((client, output));

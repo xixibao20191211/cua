@@ -158,9 +158,43 @@ impl<B: Os, T> Input<B, T> {
         };
         let window_id = match &element {
             ResolvedElement::Element { window_id, .. } => Some(*window_id),
-            ResolvedElement::None => args.opt_u64("window_id"),
+            ResolvedElement::None => match args.get("window_id") {
+                None | Some(Value::Null) => None,
+                Some(raw) => {
+                    let Some(id) = raw.as_u64().filter(|&id| id != 0) else {
+                        return Err(ToolResult::error(
+                            "window_id must be a positive integer from list_windows.",
+                        )
+                        .with_structured(json!({
+                            "code": "invalid_arguments",
+                            "effect": "refused",
+                        })));
+                    };
+                    Some(id)
+                }
+            },
         };
-        let point = args["x"].as_f64().zip(args["y"].as_f64());
+        let point = args["x"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .zip(args["y"].as_f64().filter(|v| v.is_finite()));
+        if !desktop && !call.desktop_frame {
+            if let Some((x, y)) = point {
+                if x < 0.0 || y < 0.0 {
+                    let mut refusal = Refusal::new(
+                        RefusalCode::InvalidArguments,
+                        format!(
+                            "window-local point ({x}, {y}) is outside the window (negative coordinates)"
+                        ),
+                    )
+                    .reason("point_outside_window");
+                    if let Some(wid) = window_id {
+                        refusal = refusal.target(None, wid);
+                    }
+                    return Err(refusal.into());
+                }
+            }
+        }
         Ok(Self {
             call,
             action,
@@ -407,6 +441,21 @@ impl<B: Os> Input<B, Drag> {
             )
         };
         let from = waypoints[0];
+        if !desktop && !call.desktop_frame {
+            if let Some(&(x, y)) = waypoints.iter().find(|&&(x, y)| x < 0.0 || y < 0.0) {
+                let mut refusal = Refusal::new(
+                    RefusalCode::InvalidArguments,
+                    format!(
+                        "drag: window-local point ({x}, {y}) is outside the window (negative coordinates)"
+                    ),
+                )
+                .reason("point_outside_window");
+                if let Some(wid) = window_id {
+                    refusal = refusal.target(None, wid);
+                }
+                return Err(refusal.into());
+            }
+        }
         let action = Drag {
             path: crate::drag_path::DragPath::through(waypoints, steps),
             button,
@@ -476,7 +525,15 @@ fn scope_required(tool: &str) -> ToolResult {
 /// Refuse half a point, and no point at all when the call names no element
 /// either: `target` says whether it does, or needs neither.
 fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResult> {
-    match (args["x"].is_number(), args["y"].is_number()) {
+    let finite = |key: &str| args[key].as_f64().is_some_and(f64::is_finite);
+    let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    if (present("x") && !finite("x")) || (present("y") && !finite("y")) {
+        return Err(invalid_pointer_arguments(
+            tool,
+            "x and y must be finite numbers",
+        ));
+    }
+    match (finite("x"), finite("y")) {
         (false, false) if !target => Err(invalid_pointer_arguments(
             tool,
             "no element_token and no x/y were given (a `target_id` is not an element handle)",
@@ -552,6 +609,20 @@ impl<B: Os> Input<B, Hover> {
         let (pid, window_id) = window.unzip();
         if let Some(pid) = pid {
             os.admit_pid(pid, call.prompt)?;
+        }
+        if !call.desktop_scope && !call.desktop_frame && (point.0 < 0.0 || point.1 < 0.0) {
+            let mut refusal = Refusal::new(
+                RefusalCode::InvalidArguments,
+                format!(
+                    "hover: window-local point ({}, {}) is outside the window (negative coordinates)",
+                    point.0, point.1
+                ),
+            )
+            .reason("point_outside_window");
+            if let Some(wid) = window_id {
+                refusal = refusal.target(None, wid);
+            }
+            return Err(refusal.into());
         }
         Ok(Self {
             action: Hover {
@@ -630,6 +701,27 @@ impl<B: Os> Input<B, Click> {
                 "click.capture_id requires pixel coordinates x and y.",
             ));
         }
+        let count_arg = match (args.get("count"), args.get("click_count")) {
+            (Some(c), Some(alias)) if !c.is_null() && !alias.is_null() && c != alias => {
+                return Err(invalid(
+                    "click accepts either `count` or `click_count` (1-3), not conflicting values.",
+                ));
+            }
+            (Some(c), _) if !c.is_null() => Some(c),
+            (_, Some(alias)) if !alias.is_null() => Some(alias),
+            _ => None,
+        };
+        let validated_count = match count_arg {
+            None => 1,
+            Some(raw) => raw
+                .as_u64()
+                .filter(|n| (1..=3).contains(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "click.count must be an integer from 1 to 3 (1 = single, 2 = double, 3 = triple click).",
+                    )
+                })?,
+        };
         let desktop = desktop_point(args);
         let (pid, button, count) = if desktop {
             if !call.desktop_scope {
@@ -641,10 +733,6 @@ impl<B: Os> Input<B, Click> {
                 return Err(scope_required("click"));
             }
             let click = crate::tool_args::parse_legacy_click_input(args)?;
-            let count = u64::from(click.count.unwrap_or(1));
-            if count == 0 {
-                return Err(invalid("click.count must be at least 1."));
-            }
             (
                 0,
                 click
@@ -652,11 +740,11 @@ impl<B: Os> Input<B, Click> {
                     .unwrap_or(ClickButton::Left)
                     .as_str()
                     .to_owned(),
-                count,
+                validated_count,
             )
         } else {
             let pid = named_pid(os, args)?;
-            (pid, mouse_button("click", args)?, args.u64_or("count", 1))
+            (pid, mouse_button("click", args)?, validated_count)
         };
         let action = args.str_or("action", "press");
         if os.capabilities().strict_click_count
@@ -674,7 +762,7 @@ impl<B: Os> Input<B, Click> {
             _ => return Err(invalid("click.hold must be down or up.")),
         };
         if hold.is_some()
-            && (args.get("count").is_some_and(|v| v.as_u64() != Some(1))
+            && (validated_count != 1
                 || args.get("action").is_some_and(|v| v != "press")
                 || args
                     .get("modifier")
@@ -738,4 +826,21 @@ fn click_trains_stop_at_the_advertised_triple_click() {
     );
     assert_eq!(click_train(20), 3);
     assert_eq!(click_train(2), 2);
+}
+
+#[test]
+fn click_count_alias_and_bounds_and_negative_window_coords_are_checked() {
+    let mut aliased = json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "click_count": 3});
+    crate::wire::normalize_argument_aliases("click", &mut aliased).unwrap();
+    assert_eq!(aliased["count"], 3);
+    assert!(aliased.get("click_count").is_none());
+
+    let mut conflict =
+        json!({"pid": 1, "window_id": 2, "x": 10, "y": 20, "count": 1, "click_count": 3});
+    assert!(crate::wire::normalize_argument_aliases("click", &mut conflict).is_err());
+
+    let parsed =
+        crate::tool_args::parse_legacy_click_input(&json!({"x": 5, "y": 6, "click_count": 3}))
+            .unwrap();
+    assert_eq!(parsed.count, Some(3));
 }

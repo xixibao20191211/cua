@@ -100,11 +100,25 @@ pub fn parse_legacy_click_input(
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };
-    let projected = source
+    let mut projected: serde_json::Map<String, Value> = source
         .iter()
         .filter(|(name, _)| FIELDS.contains(&name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    if let Some(alias) = source.get("click_count").filter(|v| !v.is_null()) {
+        match projected.get("count") {
+            Some(existing) if !existing.is_null() && existing != alias => {
+                return Err(ToolResult::error(
+                    "click: conflicting `count` and `click_count` values.",
+                )
+                .with_structured(json!({"code": "invalid_arguments"})));
+            }
+            Some(existing) if !existing.is_null() => {}
+            _ => {
+                projected.insert("count".to_owned(), alias.clone());
+            }
+        }
+    }
     parse_typed_input("click", Value::Object(projected))
 }
 
@@ -112,8 +126,15 @@ pub fn parse_legacy_click_input(
 pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     let x = args.require_f64("x")?;
     let y = args.require_f64("y")?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(
+            ToolResult::error("Hover coordinates x and y must be finite numbers.")
+                .with_structured(serde_json::json!({"code":"invalid_arguments"})),
+        );
+    }
     if [
         "count",
+        "click_count",
         "modifier",
         "modifiers",
         "element_token",

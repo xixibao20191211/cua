@@ -27,17 +27,37 @@ use std::collections::HashSet;
 /// carries the rectangle used, so the pointer gate refuses if the window moved
 /// before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
+    use cua_driver_core::os::{Refusal, RefusalCode};
     let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
         owner.aim(window_id, Some((x, y)))
     });
     match aimed {
         Outcome::Done(point) => Ok(point),
         Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => Ok(window_geometry(window_id)
-            .map_or((x, y), |(window_x, window_y, _, _)| {
-                (window_x.saturating_add(x), window_y.saturating_add(y))
-            })
-            .into()),
+        Outcome::NotApplicable => {
+            let Some((window_x, window_y, width, height)) = window_geometry(window_id) else {
+                return Err(Refusal::new(
+                    RefusalCode::WindowNotFound,
+                    format!("window_id {window_id} no longer exists"),
+                )
+                .target(None, window_id)
+                .into());
+            };
+            let screen_x = window_x.saturating_add(x);
+            let screen_y = window_y.saturating_add(y);
+            if x < 0 || y < 0 || x >= (width as i32) || y >= (height as i32) {
+                return Err(crate::input::PointOutsideWindow {
+                    target_window: window_id,
+                    screen_x,
+                    screen_y,
+                    window_x: x,
+                    window_y: y,
+                    bounds: (window_x, window_y, width, height),
+                }
+                .into());
+            }
+            Ok((screen_x, screen_y).into())
+        }
     }
 }
 

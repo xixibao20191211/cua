@@ -146,10 +146,39 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
         }
     }
     normalize_key_args(tool_name, args);
+    normalize_click_args(tool_name, args)?;
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
     validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Models frequently spell `click`'s `count` argument as `click_count` (1–3).
+/// Rewrite `click_count` into `count` before closed-schema validation, refusing
+/// conflicting values when both are supplied.
+fn normalize_click_args(tool_name: &str, args: &mut Value) -> Result<(), String> {
+    if tool_name != "click" {
+        return Ok(());
+    }
+    let Some(object) = args.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(alias) = object.remove("click_count") else {
+        return Ok(());
+    };
+    if alias.is_null() {
+        return Ok(());
+    }
+    match object.get("count") {
+        Some(existing) if !existing.is_null() && existing != &alias => Err(
+            "click accepts either `count` or `click_count` (1-3), not conflicting values".into(),
+        ),
+        Some(existing) if !existing.is_null() => Ok(()),
+        _ => {
+            object.insert("count".to_owned(), alias);
+            Ok(())
+        }
+    }
 }
 
 /// Validate the per-call override before dispatch so all backends accept the

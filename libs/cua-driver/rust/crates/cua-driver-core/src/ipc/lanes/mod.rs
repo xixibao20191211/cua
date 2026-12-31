@@ -144,11 +144,86 @@ pub fn line(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn parse_content_length_header(line: &[u8], limit: usize) -> Result<Option<usize>> {
+    let text = match std::str::from_utf8(line) {
+        Ok(text) => text.trim(),
+        Err(_) => return Ok(None),
+    };
+    let Some((name, value)) = text.split_once(':') else {
+        return Ok(None);
+    };
+    if !name.trim().eq_ignore_ascii_case("content-length") {
+        return Ok(None);
+    }
+    let len: usize = value
+        .trim()
+        .parse()
+        .context("invalid Content-Length header")?;
+    ensure!(len <= limit, "Content-Length {len} exceeds maximum {limit}");
+    Ok(Some(len))
+}
+
+/// Read one JSONL or `Content-Length:`-framed message synchronously from a
+/// buffered reader, skipping blank/whitespace-only lines.
+pub fn read_sync_frame(
+    reader: &mut impl std::io::BufRead,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    use std::io::{BufRead as _, Read as _};
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 && buf.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            buf.last() == Some(&b'\n'),
+            "truncated or oversized control line"
+        );
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some(body_len) = parse_content_length_header(&buf, limit)? {
+            loop {
+                buf.clear();
+                let hn = reader
+                    .by_ref()
+                    .take(limit as u64)
+                    .read_until(b'\n', &mut buf)?;
+                ensure!(
+                    hn > 0 && buf.last() == Some(&b'\n'),
+                    "truncated or oversized Content-Length header block"
+                );
+                if buf.iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; body_len];
+            reader
+                .read_exact(&mut body)
+                .context("truncated Content-Length payload")?;
+            if body.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            return Ok(Some(body));
+        }
+        return Ok(Some(buf));
+    }
+}
+
 /// Bounded and cancellation-safe, including when a select branch wins
 /// between two partial reads. A truncated command must never execute.
+/// Supports both newline-delimited JSONL and `Content-Length:` stdio framing
+/// while ignoring blank lines.
 pub struct Lines<R> {
     reader: R,
     partial: Vec<u8>,
+    content_length: Option<usize>,
+    in_headers: bool,
     limit: usize,
 }
 
@@ -157,6 +232,8 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         Self {
             reader,
             partial: Vec::new(),
+            content_length: None,
+            in_headers: false,
             limit,
         }
     }
@@ -166,19 +243,65 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     }
 
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        let room = self.limit - self.partial.len();
-        let n = (&mut self.reader)
-            .take(room as u64)
-            .read_until(b'\n', &mut self.partial)
-            .await?;
-        if n == 0 && self.partial.is_empty() {
-            return Ok(None);
+        loop {
+            if let Some(body_len) = self.content_length {
+                if self.in_headers {
+                    let room = self.limit.saturating_sub(self.partial.len());
+                    let n = (&mut self.reader)
+                        .take(room as u64)
+                        .read_until(b'\n', &mut self.partial)
+                        .await?;
+                    ensure!(
+                        n > 0 && self.partial.last() == Some(&b'\n'),
+                        "truncated or oversized Content-Length header block"
+                    );
+                    let header_done = self.partial.iter().all(u8::is_ascii_whitespace);
+                    self.partial.clear();
+                    if header_done {
+                        self.in_headers = false;
+                    }
+                    continue;
+                }
+                while self.partial.len() < body_len {
+                    let rem = body_len - self.partial.len();
+                    let chunk = self.reader.fill_buf().await?;
+                    ensure!(!chunk.is_empty(), "truncated Content-Length payload");
+                    let take = chunk.len().min(rem);
+                    self.partial.extend_from_slice(&chunk[..take]);
+                    self.reader.consume(take);
+                }
+                self.content_length = None;
+                let payload = std::mem::take(&mut self.partial);
+                if payload.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                return Ok(Some(payload));
+            }
+
+            let room = self.limit.saturating_sub(self.partial.len());
+            let n = (&mut self.reader)
+                .take(room as u64)
+                .read_until(b'\n', &mut self.partial)
+                .await?;
+            if n == 0 && self.partial.is_empty() {
+                return Ok(None);
+            }
+            ensure!(
+                self.partial.last() == Some(&b'\n'),
+                "truncated or oversized control line"
+            );
+            if self.partial.iter().all(u8::is_ascii_whitespace) {
+                self.partial.clear();
+                continue;
+            }
+            if let Some(body_len) = parse_content_length_header(&self.partial, self.limit)? {
+                self.partial.clear();
+                self.content_length = Some(body_len);
+                self.in_headers = true;
+                continue;
+            }
+            return Ok(Some(std::mem::take(&mut self.partial)));
         }
-        ensure!(
-            self.partial.last() == Some(&b'\n'),
-            "truncated or oversized control line"
-        );
-        Ok(Some(std::mem::take(&mut self.partial)))
     }
 }
 
