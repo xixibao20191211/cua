@@ -144,11 +144,129 @@ pub fn line(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+const MAX_HEADERS: usize = 32;
+
+enum HeaderLine {
+    ContentLength(usize),
+    Other,
+}
+
+fn parse_header_line(line: &[u8], limit: usize) -> Result<Option<HeaderLine>> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return Ok(None);
+    };
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    let Some((name, value)) = trimmed.split_once(':') else {
+        return Ok(None);
+    };
+    let name = name.trim();
+    if name.is_empty()
+        || !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Ok(None);
+    }
+    if name.eq_ignore_ascii_case("content-length") {
+        let value = value.trim();
+        ensure!(
+            !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+            "invalid Content-Length header"
+        );
+        let len: usize = value.parse().context("invalid Content-Length header")?;
+        ensure!(len <= limit, "Content-Length {len} exceeds maximum {limit}");
+        return Ok(Some(HeaderLine::ContentLength(len)));
+    }
+    Ok(Some(HeaderLine::Other))
+}
+
+/// Read one JSONL or `Content-Length:`-framed message synchronously from a
+/// buffered reader, skipping blank/whitespace-only lines. Accepts a final
+/// non-empty JSONL line at EOF without a trailing newline.
+pub fn read_sync_frame(
+    reader: &mut impl std::io::BufRead,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    use std::io::{BufRead as _, Read as _};
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 && buf.is_empty() {
+            return Ok(None);
+        }
+        if buf.last() != Some(&b'\n') {
+            ensure!(buf.len() < limit, "truncated or oversized control line");
+            if buf.iter().all(u8::is_ascii_whitespace) {
+                return Ok(None);
+            }
+            if parse_header_line(&buf, limit)?.is_some() {
+                bail!("truncated Content-Length header block");
+            }
+            return Ok(Some(buf));
+        }
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some(first_header) = parse_header_line(&buf, limit)? {
+            let mut content_length = match first_header {
+                HeaderLine::ContentLength(len) => Some(len),
+                HeaderLine::Other => None,
+            };
+            let mut header_count = 1usize;
+            loop {
+                buf.clear();
+                let hn = reader
+                    .by_ref()
+                    .take(limit as u64)
+                    .read_until(b'\n', &mut buf)?;
+                ensure!(
+                    hn > 0 && buf.last() == Some(&b'\n'),
+                    "truncated or oversized Content-Length header block"
+                );
+                if buf.iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+                header_count += 1;
+                ensure!(
+                    header_count <= MAX_HEADERS,
+                    "too many framing headers (max {MAX_HEADERS})"
+                );
+                let header = parse_header_line(&buf, limit)?
+                    .ok_or_else(|| anyhow::anyhow!("malformed Content-Length header line"))?;
+                if let HeaderLine::ContentLength(len) = header {
+                    ensure!(content_length.is_none(), "duplicate Content-Length header");
+                    content_length = Some(len);
+                }
+            }
+            let body_len =
+                content_length.ok_or_else(|| anyhow::anyhow!("missing Content-Length header"))?;
+            let mut body = vec![0u8; body_len];
+            reader
+                .read_exact(&mut body)
+                .context("truncated Content-Length payload")?;
+            if body.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            return Ok(Some(body));
+        }
+        return Ok(Some(buf));
+    }
+}
+
 /// Bounded and cancellation-safe, including when a select branch wins
 /// between two partial reads. A truncated command must never execute.
+/// Supports both newline-delimited JSONL and `Content-Length:` stdio framing
+/// while ignoring blank lines.
 pub struct Lines<R> {
     reader: R,
     partial: Vec<u8>,
+    content_length: Option<usize>,
+    header_count: usize,
+    in_headers: bool,
+    allow_eof_line: bool,
     limit: usize,
 }
 
@@ -157,7 +275,20 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         Self {
             reader,
             partial: Vec::new(),
+            content_length: None,
+            header_count: 0,
+            in_headers: false,
+            allow_eof_line: false,
             limit,
+        }
+    }
+
+    /// Stdio reader variant that also accepts a final non-empty JSONL line at
+    /// EOF without a trailing newline (matching `BufRead::read_line`).
+    pub fn new_stdio(reader: R, limit: usize) -> Self {
+        Self {
+            allow_eof_line: true,
+            ..Self::new(reader, limit)
         }
     }
 
@@ -166,19 +297,99 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
     }
 
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
-        let room = self.limit - self.partial.len();
-        let n = (&mut self.reader)
-            .take(room as u64)
-            .read_until(b'\n', &mut self.partial)
-            .await?;
-        if n == 0 && self.partial.is_empty() {
-            return Ok(None);
+        loop {
+            if self.in_headers {
+                let room = self.limit.saturating_sub(self.partial.len());
+                let n = (&mut self.reader)
+                    .take(room as u64)
+                    .read_until(b'\n', &mut self.partial)
+                    .await?;
+                ensure!(
+                    n > 0 && self.partial.last() == Some(&b'\n'),
+                    "truncated or oversized Content-Length header block"
+                );
+                if self.partial.iter().all(u8::is_ascii_whitespace) {
+                    self.partial.clear();
+                    self.in_headers = false;
+                    self.header_count = 0;
+                    ensure!(
+                        self.content_length.is_some(),
+                        "missing Content-Length header"
+                    );
+                    continue;
+                }
+                self.header_count += 1;
+                ensure!(
+                    self.header_count <= MAX_HEADERS,
+                    "too many framing headers (max {MAX_HEADERS})"
+                );
+                let header = parse_header_line(&self.partial, self.limit)?
+                    .ok_or_else(|| anyhow::anyhow!("malformed Content-Length header line"))?;
+                self.partial.clear();
+                if let HeaderLine::ContentLength(len) = header {
+                    ensure!(
+                        self.content_length.is_none(),
+                        "duplicate Content-Length header"
+                    );
+                    self.content_length = Some(len);
+                }
+                continue;
+            }
+
+            if let Some(body_len) = self.content_length {
+                while self.partial.len() < body_len {
+                    let rem = body_len - self.partial.len();
+                    let chunk = self.reader.fill_buf().await?;
+                    ensure!(!chunk.is_empty(), "truncated Content-Length payload");
+                    let take = chunk.len().min(rem);
+                    self.partial.extend_from_slice(&chunk[..take]);
+                    self.reader.consume(take);
+                }
+                self.content_length = None;
+                let payload = std::mem::take(&mut self.partial);
+                if payload.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                return Ok(Some(payload));
+            }
+
+            let room = self.limit.saturating_sub(self.partial.len());
+            let n = (&mut self.reader)
+                .take(room as u64)
+                .read_until(b'\n', &mut self.partial)
+                .await?;
+            if n == 0 && self.partial.is_empty() {
+                return Ok(None);
+            }
+            if self.partial.last() != Some(&b'\n') {
+                if self.allow_eof_line && self.partial.len() < self.limit {
+                    let line = std::mem::take(&mut self.partial);
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        return Ok(None);
+                    }
+                    if parse_header_line(&line, self.limit)?.is_some() {
+                        bail!("truncated Content-Length header block");
+                    }
+                    return Ok(Some(line));
+                }
+                bail!("truncated or oversized control line");
+            }
+            if self.partial.iter().all(u8::is_ascii_whitespace) {
+                self.partial.clear();
+                continue;
+            }
+            if let Some(first_header) = parse_header_line(&self.partial, self.limit)? {
+                self.partial.clear();
+                self.in_headers = true;
+                self.header_count = 1;
+                self.content_length = match first_header {
+                    HeaderLine::ContentLength(len) => Some(len),
+                    HeaderLine::Other => None,
+                };
+                continue;
+            }
+            return Ok(Some(std::mem::take(&mut self.partial)));
         }
-        ensure!(
-            self.partial.last() == Some(&b'\n'),
-            "truncated or oversized control line"
-        );
-        Ok(Some(std::mem::take(&mut self.partial)))
     }
 }
 

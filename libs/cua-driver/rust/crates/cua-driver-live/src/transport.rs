@@ -28,7 +28,6 @@ use cua_driver_core::{
     protocol::{initialize_result, Request, Response},
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -350,18 +349,13 @@ async fn send_metadata(
 }
 
 fn read_stdin() -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(64);
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
-        loop {
-            let mut line = String::new();
-            if !matches!(
-                input.by_ref().take(65537).read_line(&mut line),
-                Ok(1..=65536)
-            ) {
-                break;
-            }
-            if tx.blocking_send(serde_json::from_str(&line)).is_err() {
+        while let Ok(Some(frame)) =
+            cua_driver_core::ipc::lanes::read_sync_frame(&mut input, MAX_COMMAND)
+        {
+            if tx.blocking_send(serde_json::from_slice(&frame)).is_err() {
                 break;
             }
         }
@@ -373,7 +367,7 @@ fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(
     input: R,
     limit: usize,
 ) -> mpsc::Receiver<Message> {
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let mut input = Lines::new(input, limit);
         loop {
@@ -394,7 +388,7 @@ pub async fn serve(
     viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
-    let out = Output::open(io::stdout())?;
+    let out = Output::open(crate::stdio_guard::protocol_stdout()?)?;
     serve_with(live, viewer, desktop, read_stdin(), out).await
 }
 
@@ -411,13 +405,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     viewer.native = frames.is_some();
-    let limit = if desktop.is_some_and(|d| d.registry.is_some()) {
-        MAX_COMMAND
-    } else {
-        65536
-    };
     let out = Output::open_async(writer, frames);
-    serve_with(live, viewer, desktop, read_async(reader, limit), out).await
+    serve_with(live, viewer, desktop, read_async(reader, MAX_COMMAND), out).await
 }
 
 async fn serve_with(
