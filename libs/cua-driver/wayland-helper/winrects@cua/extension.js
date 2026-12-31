@@ -646,8 +646,8 @@ function drawBadgeChip(cr, glyph, filled, fillColor) {
 export default class WinRectsExtension extends Extension {
   enable() {
     this._captureClones = new Map();
-    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 50)
-      throw new Error('winrects@cua is unsupported on GNOME Shell 50 or newer for session safety');
+    if (Number.parseInt(Config.PACKAGE_VERSION, 10) >= 51)
+      throw new Error('winrects@cua is unsupported on GNOME Shell 51 or newer for session safety');
     this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._impl.export(Gio.DBus.session, '/org/cua/WinRects');
     this._nameId = Gio.bus_own_name(
@@ -1041,10 +1041,25 @@ export default class WinRectsExtension extends Extension {
       invocation.return_value(new GLib.Variant('(b)', [false]));
       return;
     }
-    target.activate(global.get_current_time());
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-      invocation.return_value(new GLib.Variant('(b)', [global.display.focus_window === target]));
-      return GLib.SOURCE_REMOVE;
+    const now = global.get_current_time();
+    if (Main.overview?.visible && typeof Main.overview.hide === 'function')
+      Main.overview.hide();
+    if (target.minimized && typeof target.unminimize === 'function')
+      target.unminimize();
+    if (typeof Main.activateWindow === 'function')
+      Main.activateWindow(target, now);
+    else
+      target.activate(now);
+    let attempts = 0;
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+      attempts += 1;
+      const focused = global.display.focus_window === target;
+      if (focused || attempts >= 5) {
+        invocation.return_value(new GLib.Variant('(b)', [focused]));
+        return GLib.SOURCE_REMOVE;
+      }
+      if (attempts === 2) target.activate(global.get_current_time());
+      return GLib.SOURCE_CONTINUE;
     });
   }
   Move(id, x, y) {

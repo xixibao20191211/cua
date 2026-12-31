@@ -42,7 +42,11 @@ globalThis.helperMocks = {
     get: () => globalThis.helperMocks.cairo,
     construct: () => { bump('cairo'); return stub; },
   }),
-  Main: { layoutManager: stub },
+  Main: {
+    layoutManager: stub,
+    overview: { visible: false, hide() { this.visible = false; } },
+    activateWindow(win, time) { win.activate(time); },
+  },
 };
 register(`data:text/javascript,${encodeURIComponent(`
 export async function resolve(specifier, context, next) {
@@ -56,7 +60,7 @@ export async function load(url, context, next) {
     let source;
     if (name.endsWith('/extension.js')) source = 'export class Extension {}';
     else if (name.includes('/config.js')) source = 'export const PACKAGE_VERSION = globalThis.shellVersion';
-    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager';
+    else if (name.endsWith('/main.js')) source = 'export const layoutManager = globalThis.helperMocks.Main.layoutManager; export const overview = globalThis.helperMocks.Main.overview; export const activateWindow = (...a) => globalThis.helperMocks.Main.activateWindow(...a);';
     else if (name.endsWith('/keyboardManager.js')) source = 'export const getKeyboardManager = () => globalThis.helperMocks.keyboard';
     else source = 'export default globalThis.helperMocks[' + JSON.stringify(name.replace('gi://', '')) + ']';
     return { format: 'module', source, shortCircuit: true };
@@ -72,9 +76,9 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
   const { default: Extension } = await import(`${extension}?${version}`);
   const helper = new Extension();
   for (const key of Object.keys(counts)) delete counts[key];
-  if (Number.parseInt(version, 10) >= 50) {
+  if (Number.parseInt(version, 10) >= 51) {
     assert.throws(() => helper.enable(), {
-      message: 'winrects@cua is unsupported on GNOME Shell 50 or newer for session safety',
+      message: 'winrects@cua is unsupported on GNOME Shell 51 or newer for session safety',
     });
     assert.deepEqual(counts, {});
     helper.disable();
@@ -93,7 +97,7 @@ for (const version of ['50', '50.1', '50.beta', '50.rc', '51', '45', '46', '47',
   }
 }
 const metadata = JSON.parse(await readFile(new URL('metadata.json', extension)));
-assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
+assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49', '50']);
 
 // API 14: what a key press goes through, and which windows are popups.
 {
@@ -248,4 +252,46 @@ assert.deepEqual(metadata['shell-version'], ['45', '46', '47', '48', '49']);
   assert.equal(helper._path, null, 'hiding stops the path');
   helper.disable();
   delete globalThis.helperClock;
+}
+
+// GNOME 50 startup overview dismissal during ActivateAsync.
+{
+  const { default: Extension } = await import(`${extension}?activate50`);
+  const helper = new Extension();
+  let timerCb = null;
+  const origTimeoutAdd = globalThis.helperMocks.GLib.timeout_add;
+  globalThis.helperMocks.GLib.Variant = class { constructor(sig, val) { this.sig = sig; this.val = val; } };
+  globalThis.helperMocks.GLib.SOURCE_REMOVE = false;
+  globalThis.helperMocks.GLib.SOURCE_CONTINUE = true;
+  globalThis.helperMocks.GLib.timeout_add = (_prio, _ms, cb) => { timerCb = cb; return 99; };
+  globalThis.helperMocks.Main.overview.visible = true;
+
+  let activatedCalls = 0;
+  const target = {
+    get_stable_sequence: () => 42,
+    minimized: true,
+    unminimize() { this.minimized = false; },
+    activate() {
+      activatedCalls += 1;
+      if (!globalThis.helperMocks.Main.overview.visible && activatedCalls >= 2)
+        globalThis.global.display.focus_window = target;
+    },
+  };
+  const nodeGlobal = globalThis.global;
+  globalThis.global = {
+    get_current_time: () => 1234,
+    get_window_actors: () => [{ meta_window: target, visible: true }],
+    display: { focus_window: null },
+  };
+  let returned = null;
+  helper.ActivateAsync([42], { return_value: v => { returned = v; } });
+  assert.equal(globalThis.helperMocks.Main.overview.visible, false, 'overview dismissed');
+  assert.equal(target.minimized, false, 'unminimized before activate');
+  assert.equal(timerCb(), true);
+  assert.equal(timerCb(), true);
+  assert.equal(timerCb(), false);
+  assert.deepEqual(returned.val, [true]);
+
+  globalThis.helperMocks.GLib.timeout_add = origTimeoutAdd;
+  globalThis.global = nodeGlobal;
 }

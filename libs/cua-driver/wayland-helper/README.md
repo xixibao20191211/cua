@@ -79,20 +79,19 @@ needed (unlike libei/RemoteDesktop).
 
 ## GNOME Shell compatibility
 
-GNOME 45–49 remain supported. GNOME 50 and newer are temporarily refused
-for session safety following reports of session-ending crashes. This is
-containment, not a fix for the underlying native crash. Without the helper,
-window geometry, capture, activation, and the agent cursor are unavailable.
+GNOME 45–50 are supported. GNOME 51 and newer are refused until qualified for
+session safety. Without the helper, window geometry, capture, activation, and
+the agent cursor are unavailable.
 
-Existing v8/v10 users on GNOME 50 must run
-`gnome-extensions disable winrects@cua` before further diagnostics and keep
-it disabled. Replacing files does not unload an already-active extension.
+Existing v8/v10 users on GNOME 50 must upgrade to the current helper
+(`install.sh --force`, then log out and back in) so cursor-free stage capture
+is loaded; replacing files on disk does not unload an already-active extension.
 
 API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, API 14
-adds `GetKeyboard` and the `popup` flag, and all keep this guard. T3 Code's v10 does
-not have this safety guard. Both installers overwrite an installed helper
-of the same version, so whichever app installed last determines whether the
-guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
+adds `GetKeyboard` and the `popup` flag, and all keep the unqualified-major
+version guard. T3 Code's v10 does not have this safety guard. Both installers
+overwrite an installed helper of the same version, so whichever app installed
+last determines whether the guard is present.
 
 ## Install
 
@@ -103,7 +102,7 @@ guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
 gnome-extensions info winrects@cua
 ```
 
-On GNOME 45–49, expect State: ACTIVE. On GNOME 50 and newer, expect
+On GNOME 45–50, expect State: ACTIVE. On GNOME 51 and newer, expect
 OUT OF DATE or ERROR instead.
 
 cua-driver auto-detects it at runtime (`wayland::shell_helper`). AX operations
