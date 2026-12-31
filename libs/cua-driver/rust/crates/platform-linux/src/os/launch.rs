@@ -116,7 +116,9 @@ fn start(launch: Launch, browser: Option<PreferredApp>) -> Result<Started, Strin
     if let Some(browser) = browser {
         let file = crate::installed_apps::defaults::launcher(&browser.identifier)
             .ok_or("The authorized browser launcher is no longer available.")?;
-        let child = Command::new("gio")
+        let mut gio = Command::new("gio");
+        silent(&mut gio);
+        let child = gio
             .arg("launch")
             .arg(file)
             .args(&launch.urls)
@@ -125,8 +127,9 @@ fn start(launch: Launch, browser: Option<PreferredApp>) -> Result<Started, Strin
                 if error.kind() != std::io::ErrorKind::NotFound {
                     return Err(error);
                 }
-                Command::new("gtk-launch")
-                    .arg("--")
+                let mut gtk = Command::new("gtk-launch");
+                silent(&mut gtk);
+                gtk.arg("--")
                     .arg(format!("{}.desktop", browser.identifier))
                     .args(&launch.urls)
                     .spawn()
