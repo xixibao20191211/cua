@@ -409,6 +409,30 @@ impl X {
         }
         let _ = self.conn.flush();
     }
+
+    pub(super) fn is_minimized(&self, window: Window) -> bool {
+        let Ok(state_cookie) = self.conn.intern_atom(false, b"_NET_WM_STATE") else {
+            return false;
+        };
+        let Ok(hidden_cookie) = self.conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN") else {
+            return false;
+        };
+        let (Ok(state), Ok(hidden)) = (state_cookie.reply(), hidden_cookie.reply()) else {
+            return false;
+        };
+        let Ok(cookie) = self
+            .conn
+            .get_property(false, window, state.atom, AtomEnum::ATOM, 0, 1024)
+        else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        reply
+            .value32()
+            .is_some_and(|mut atoms| atoms.any(|atom| atom == hidden.atom))
+    }
 }
 
 /// X timestamps come from PropertyNotify. Checking the request is a

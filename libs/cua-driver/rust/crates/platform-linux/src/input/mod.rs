@@ -1770,6 +1770,17 @@ pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
     Ok(prior.map(u64::from))
 }
 
+/// Returns whether `xid` currently carries `_NET_WM_STATE_HIDDEN`.
+pub fn x11_is_window_minimized(xid: u64) -> bool {
+    let Ok(target) = Window::try_from(xid) else {
+        return false;
+    };
+    let Ok(x) = focus_guard::X::open() else {
+        return false;
+    };
+    x.is_minimized(target)
+}
+
 fn button_code(button: u8) -> Result<Key> {
     match button {
         1 => Ok(Key::BTN_LEFT),
