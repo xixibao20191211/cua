@@ -243,6 +243,8 @@ async fn serve_claimed_socket(
     sdk.shutdown()
         .await
         .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
+    #[cfg(target_os = "linux")]
+    platform_linux::shutdown_mpx_devices();
     result
 }
 

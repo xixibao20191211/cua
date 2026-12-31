@@ -841,6 +841,19 @@ pub fn forget_master_pointer(cursor_id: &str) {
     mpx().forget(cursor_id);
 }
 
+/// Release every MPX master pair held by this process, ignoring popup waiters.
+/// In `Pool` mode this clears `_CUA_MPX_HOLDER` and parks pointers bottom-right;
+/// in `Remove` mode it removes the master pairs via `XIRemoveMaster`.
+pub(crate) fn release_all_master_pairs() {
+    let mut pool = mpx();
+    let ids: Vec<String> = pool.masters.keys().cloned().collect();
+    for id in ids {
+        pool.release(&id);
+    }
+    pool.last_use.clear();
+    pool.popups.clear();
+}
+
 fn popups_mapped(windows: &[u64]) -> Option<bool> {
     let (conn, _) = RustConnection::connect(None).ok()?;
     let mut mapped = false;
@@ -1296,6 +1309,14 @@ pub(crate) fn release_orphaned_master_pairs() {
                 read_holder_mark(display, pointer_id, atom).as_deref(),
                 &name,
             );
+            if holder == PairHolder::Unknown {
+                tracing::warn!(
+                    pointer_id,
+                    name = %name,
+                    "skipping orphaned-looking CUA MPX master pair with unknown holder"
+                );
+                continue;
+            }
             let creator_gone = || {
                 mpx_owner::Owner::from_pointer_name(&name)
                     .is_some_and(|creator| creator.stale_in(&owner))
