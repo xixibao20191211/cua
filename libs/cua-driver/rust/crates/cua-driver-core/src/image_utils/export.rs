@@ -19,9 +19,9 @@ pub const MAX_JPEG_QUALITY: u8 = 95;
 /// How a screenshot is encoded for the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenshotEncoding {
-    /// Lossless PNG with alpha (the default).
+    /// Lossless PNG with alpha.
     Png,
-    /// Baseline JPEG at `quality` (1 to [`MAX_JPEG_QUALITY`]); alpha is dropped.
+    /// Baseline JPEG at `quality` (1 to [`MAX_JPEG_QUALITY`]); alpha is dropped (the default).
     Jpeg { quality: u8 },
 }
 
@@ -45,8 +45,9 @@ impl ScreenshotEncoding {
     }
 
     /// Resolve the encoding from a `format` (`"png"` or `"jpeg"`) and a JPEG
-    /// `quality` argument. Both omitted (or `null`) is PNG; a quality without
-    /// `"jpeg"` is refused rather than ignored. `Err` names the problem.
+    /// `quality` argument. Both omitted (or `null`) is JPEG at
+    /// [`DEFAULT_JPEG_QUALITY`]; a quality with explicit `"png"` is refused
+    /// rather than ignored. `Err` names the problem.
     pub fn from_args(
         format_name: &str,
         format: Option<&serde_json::Value>,
@@ -76,13 +77,13 @@ impl ScreenshotEncoding {
             },
         };
         match (format, quality) {
-            (Some(true), quality) => Ok(Self::Jpeg {
+            (Some(true), quality) | (None, quality) => Ok(Self::Jpeg {
                 quality: quality.unwrap_or(DEFAULT_JPEG_QUALITY),
             }),
-            (_, Some(_)) => Err(format!(
+            (Some(false), Some(_)) => Err(format!(
                 "{quality_name} applies only with {format_name}: \"jpeg\""
             )),
-            (_, None) => Ok(Self::Png),
+            (Some(false), None) => Ok(Self::Png),
         }
     }
 }

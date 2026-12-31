@@ -951,11 +951,11 @@ impl Operation {
                     Macos => "Default true. False returns the tree only. screenshot_out_file still forces capture.",
                 })},
                 "screenshot_out_file": {"type": "string", "description": (match platform {
-                    Linux => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                    Linux => "When set, write the screenshot (JPEG, or PNG with screenshot_format:\"png\") to \
                         this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead.",
-                    Windows => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                    Windows => "When set, write the screenshot (JPEG, or PNG with screenshot_format:\"png\") to \
                         this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead.",
-                    Macos => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                    Macos => "When set, write the screenshot (JPEG, or PNG with screenshot_format:\"png\") to \
                         this file path (~ expanded) instead of embedding base64 in the response. The structured \
                         output will contain screenshot_file_path instead.",
                 })},
@@ -1208,9 +1208,9 @@ impl Operation {
 
 fn screenshot_format_schema() -> Value {
     json!({"type": "string", "enum": ["png","jpeg"],
-        "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is \
-        smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); \
-        pixel coordinates are unchanged."})
+        "description": "Encoding of the returned screenshot. Default \"jpeg\" (quality 85), \
+        which is smaller, drops alpha, and mints no capture_id. Pass \"png\" for lossless \
+        output or when a capture_id is needed; pixel coordinates are unchanged."})
 }
 
 fn screenshot_quality_schema() -> Value {

@@ -86,7 +86,7 @@ impl ImageDefaults {
 pub fn config_json() -> Value {
     let saved = ImageDefaults::default().with_saved();
     json!({
-        "format": saved.format.unwrap_or(ImageFormat::Png),
+        "format": saved.format.unwrap_or(ImageFormat::Jpeg),
         "quality": saved.quality.unwrap_or(DEFAULT_JPEG_QUALITY)
     })
 }
@@ -97,7 +97,7 @@ pub fn config_schema_properties() -> Map<String, Value> {
             "image.format".into(),
             json!({
                 "type":"string","enum":["png","jpeg","default"],
-                "description":"Screenshot format for new packed MCP sessions. Default png."
+                "description":"Screenshot format for new packed MCP sessions. Default jpeg."
             }),
         ),
         (
